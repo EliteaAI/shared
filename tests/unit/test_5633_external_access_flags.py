@@ -25,10 +25,10 @@ database, mock = load_secret_engines()
 vault_tools = load_vault_tools()
 
 _EMPTY_CACHE = {
-    "secrets": {},
-    "hidden_secrets": {},
-    "shared_secrets": {},
-    "external_access": {},
+    "secrets": None,
+    "hidden_secrets": None,
+    "shared_secrets": None,
+    "external_access": None,
 }
 
 
@@ -50,12 +50,16 @@ class _FakeQuery:
 
 
 class _FakeSession:
-    def __init__(self, row):
+    def __init__(self, row, key_row=None):
         self._row = row
+        self._key_row = key_row
         self.commits = 0
         self.rollbacks = 0
 
-    def query(self, *a, **kw):
+    def query(self, model, *a, **kw):
+        # _read loads the key row (SecretsKey) and the data row in one session
+        if self._key_row is not None and model is database.SecretsKey:
+            return _FakeQuery(self._key_row)
         return _FakeQuery(self._row)
 
     def commit(self):
@@ -84,7 +88,8 @@ def _make_database_engine(section_data, fernet_key):
     engine._cache = dict(_EMPTY_CACHE)
     engine.master_key = None
     engine._read_key = lambda: fernet_key
-    database.context.db.make_session = lambda *a, **kw: _FakeSession(encrypted_row)
+    key_row = _FakeRow(fernet_key)
+    database.context.db.make_session = lambda *a, **kw: _FakeSession(encrypted_row, key_row)
     return engine, encrypted_row
 
 

@@ -29,9 +29,11 @@ from pylon.core.tools.context import Context as Holder  # pylint: disable=E0401
 from tools import context  # pylint: disable=E0401
 
 
-def get_project_id(project: Any) -> Optional[int]:
+def get_project_id(project: Any, verify: bool = True) -> Optional[int]:
     if project is None:
         return None
+    elif verify is False and isinstance(project, int) and not isinstance(project, bool):
+        return project  # engines that fail loudly on a missing project opt out of the lookup RPC
     elif isinstance(project, (int, str)):
         project = context.rpc_manager.call.project_get_or_404(project_id=project)
         return project.id
@@ -57,6 +59,7 @@ class EngineBase(metaclass=EngineMeta):  # pylint: disable=R0902
         log.info("SecretEngine.__getattr__(%s)", name)
 
     template_node_name = "secret"
+    verify_project = True  # database engine sets False: it raises on first read of a missing project
 
     @classmethod
     def from_project(cls, project, **kwargs):
@@ -69,16 +72,16 @@ class EngineBase(metaclass=EngineMeta):  # pylint: disable=R0902
             **kwargs
     ):
         _ = project, fix_project_auth, kwargs
-        self.project_id = get_project_id(project)
+        self.project_id = get_project_id(project, verify=self.verify_project)
         #
         self.track_used_secrets = track_used_secrets
         self.used_secrets = set()
         #
         self._cache = {
-            "secrets": {},
-            "hidden_secrets": {},
-            "shared_secrets": {},
-            "external_access": {},
+            "secrets": None,
+            "hidden_secrets": None,
+            "shared_secrets": None,
+            "external_access": None,
         }
         #
         self.set_project_secrets = self.set_secrets
@@ -182,7 +185,7 @@ class EngineBase(metaclass=EngineMeta):  # pylint: disable=R0902
     def get_external_access(self, *args, **kwargs):
         _ = args, kwargs
         #
-        if not self._cache["external_access"]:
+        if self._cache["external_access"] is None:
             data = self._read()
             # Absent section means nothing is shareable, which is the safe default
             # and is why no migration is needed for pre-existing projects.
@@ -193,7 +196,7 @@ class EngineBase(metaclass=EngineMeta):  # pylint: disable=R0902
     def get_secrets(self, *args, **kwargs):
         _ = args, kwargs
         #
-        if not self._cache["secrets"]:
+        if self._cache["secrets"] is None:
             data = self._read()
             self._cache["secrets"] = data["secrets"]
         #
@@ -202,7 +205,7 @@ class EngineBase(metaclass=EngineMeta):  # pylint: disable=R0902
     def get_hidden_secrets(self, *args, **kwargs):
         _ = args, kwargs
         #
-        if not self._cache["hidden_secrets"]:
+        if self._cache["hidden_secrets"] is None:
             data = self._read()
             self._cache["hidden_secrets"] = data["hidden_secrets"]
         #
@@ -211,7 +214,7 @@ class EngineBase(metaclass=EngineMeta):  # pylint: disable=R0902
     def get_all_secrets(self, *args, **kwargs):
         _ = args, kwargs
         #
-        if not self._cache["shared_secrets"]:
+        if self._cache["shared_secrets"] is None:
             self._cache["shared_secrets"] = self.__class__().get_secrets()
         #
         all_secrets = self._cache["shared_secrets"].copy()

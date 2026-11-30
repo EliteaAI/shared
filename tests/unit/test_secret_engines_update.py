@@ -67,7 +67,7 @@ def _make_database_engine(section_data, fernet_key):
 
     engine = database.Engine.__new__(database.Engine)
     engine.project_id = 1
-    engine._cache = {"secrets": {}, "hidden_secrets": {}, "shared_secrets": {}}
+    engine._cache = {"secrets": None, "hidden_secrets": None, "shared_secrets": None, "external_access": None}
     engine.master_key = None
     engine._read_key = lambda: fernet_key
     database.context.db.make_session = lambda *a, **kw: fake_session
@@ -140,7 +140,7 @@ def test_update_hidden_secrets_targets_hidden_section_only():
 def _make_mock_engine():
     engine = mock.Engine.__new__(mock.Engine)
     engine.project_id = 1
-    engine._cache = {"secrets": {}, "hidden_secrets": {}, "shared_secrets": {}}
+    engine._cache = {"secrets": None, "hidden_secrets": None, "shared_secrets": None, "external_access": None}
     mock.Engine.storage = {engine.secrets_key: {"secrets": {}, "hidden_secrets": {}}}
     return engine
 

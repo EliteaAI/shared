@@ -28,8 +28,10 @@ here: it would write governed generations into the legacy section, where this ve
 """
 
 import json
+import time
 
 from cryptography.fernet import Fernet  # pylint: disable=E0401
+from pylon.core.tools import log  # pylint: disable=E0401
 
 from tools import context  # pylint: disable=E0401
 from tools import config as c  # pylint: disable=E0401
@@ -39,6 +41,34 @@ from ...models.secrets import SecretsKey, SecretsData
 
 
 LEGACY_GOVERNED_SECTION = "credential_store"  # where governed material lived before the row split (migrated lazily)
+
+INVALIDATE_EVENT = "secrets_cache_invalidate"
+# Decrypted legacy blobs per db_key; other replicas are told via INVALIDATE_EVENT, TTL bounds a missed event
+_read_cache = {}  # db_key -> (expires_at, data)
+_READ_CACHE_TTL = 5
+_READ_CACHE_MAX = 1024
+_write_epochs = {}  # db_key -> local write count; a read that overlaps a write must not fill the cache
+
+
+def invalidate_local(db_key):
+    _write_epochs[db_key] = _write_epochs.get(db_key, 0) + 1
+    _read_cache.pop(db_key, None)
+
+
+def _store_read_cache(db_key, data):
+    # Constant TTL keeps insertion order == expiry order: drop expired from the front, then the oldest if full
+    now = time.monotonic()
+    while _read_cache:
+        oldest = next(iter(_read_cache))
+        if _read_cache[oldest][0] > now and len(_read_cache) < _READ_CACHE_MAX:
+            break
+        del _read_cache[oldest]
+    _read_cache[db_key] = (now + _READ_CACHE_TTL, data)
+
+
+def _copy(data):
+    # Sections are flat dicts, so copying one level below the top keeps the cache safe from caller mutation
+    return {name: dict(value) if isinstance(value, dict) else value for name, value in data.items()}
 
 
 class SectionCheckFailed(Exception):
@@ -52,6 +82,8 @@ class GovernedSectionMoved(Exception):
 class Engine(EngineBase):  # pylint: disable=R0902
     """ Engine class """
     # TODO: use project and system schemas here too
+
+    verify_project = False  # _read raises for a project without secrets rows
 
     @property
     def db_key(self):
@@ -69,6 +101,13 @@ class Engine(EngineBase):  # pylint: disable=R0902
         self.master_key = None
         if c.SECRETS_MASTER_KEY is not None:
             self.master_key = c.SECRETS_MASTER_KEY.encode()
+
+    def _invalidate(self):
+        invalidate_local(self.db_key)
+        try:
+            context.event_manager.fire_event(INVALIDATE_EVENT, self.db_key)
+        except:  # pylint: disable=W0702
+            log.exception("Failed to announce secrets cache invalidation for %s", self.db_key)
 
     def _write_key(self, key):
         if self.master_key is None:
@@ -90,6 +129,7 @@ class Engine(EngineBase):  # pylint: disable=R0902
             except:  # pylint: disable=W0702
                 session.rollback()
                 raise
+        self._invalidate()
 
     def _unwrap_key(self, data):
         if self.master_key is not None:
@@ -121,12 +161,29 @@ class Engine(EngineBase):  # pylint: disable=R0902
             except:  # pylint: disable=W0702
                 session.rollback()
                 raise
+        self._invalidate()
 
-    def _read(self):
-        key = self._read_key()
+    def _read(self, fresh=False):
+        db_key = self.db_key
+        if not fresh:
+            cached = _read_cache.get(db_key)
+            if cached is not None and cached[0] > time.monotonic():
+                return _copy(cached[1])
+        epoch = _write_epochs.get(db_key, 0)
         with context.db.make_session() as session:
-            data = session.query(SecretsData).get(self.db_key).data
-        return json.loads(Fernet(key).decrypt(data).decode())
+            key_obj = session.query(SecretsKey).get(db_key)
+            data_obj = session.query(SecretsData).get(db_key)
+        if key_obj is None or data_obj is None:
+            raise RuntimeError(f"No secrets for {db_key}: project not found or not initialized")
+        data = json.loads(Fernet(self._unwrap_key(key_obj.data)).decrypt(data_obj.data).decode())
+        if _write_epochs.get(db_key, 0) == epoch:
+            _store_read_cache(db_key, data)
+        return _copy(data)
+
+    def get_external_access(self, *args, **kwargs):
+        _ = args, kwargs
+        # Sharing flags gate cross-project reads: always read them fresh so a revoke applies at once
+        return self._read(fresh=True).get("external_access", {})
 
     def _write_section(self, section, value):
         # Lock the row before reading it, so concurrent writers to different
@@ -149,6 +206,7 @@ class Engine(EngineBase):  # pylint: disable=R0902
             except:  # pylint: disable=W0702
                 session.rollback()
                 raise
+        self._invalidate()
         #
         self._cache[section] = value
 
@@ -192,6 +250,7 @@ class Engine(EngineBase):  # pylint: disable=R0902
             except:  # pylint: disable=W0702
                 session.rollback()
                 raise
+        self._invalidate()
         #
         self._cache[section] = target
         return target
@@ -272,7 +331,9 @@ class Engine(EngineBase):  # pylint: disable=R0902
             except:  # pylint: disable=W0702
                 session.rollback()
                 raise
-            return target
+        if migrating:
+            self._invalidate()  # the migration rewrote the legacy blob
+        return target
 
     @staticmethod
     def _lock_row(session, row_id):
@@ -340,3 +401,4 @@ class Engine(EngineBase):  # pylint: disable=R0902
             except:  # pylint: disable=W0702
                 session.rollback()
                 raise
+        self._invalidate()

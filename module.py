@@ -157,6 +157,8 @@ class Module(module.ModuleModel):
         TheConfig.__old_config = _config
         self.descriptor.register_tool('constants', _config)
         self.descriptor.register_tool('config', _config)
+        # Other replicas' secret writes evict this process' decrypted-secrets cache
+        self.context.event_manager.register_listener("secrets_cache_invalidate", self._on_secrets_cache_invalidate)
 
         # from .tools.config import Config
         # self.descriptor.register_tool('config', Config())
@@ -311,9 +313,22 @@ class Module(module.ModuleModel):
             log.warning('Scheduling plugin not available, storage retention cleanup will not run automatically')
 
 
+    @staticmethod
+    def _on_secrets_cache_invalidate(context, event, payload):
+        _ = context, event
+        from .tools.secret_engines.database import invalidate_local  # pylint: disable=C0415
+        invalidate_local(payload)
+
     def deinit(self):
         """ De-init module """
         log.info("De-initializing module Shared")
+        #
+        try:
+            self.context.event_manager.unregister_listener(
+                "secrets_cache_invalidate", self._on_secrets_cache_invalidate,
+            )
+        except:  # pylint: disable=W0702
+            pass
         #
         try:
             import sqlalchemy  # pylint: disable=E0401,C0415
