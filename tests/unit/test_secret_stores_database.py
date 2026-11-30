@@ -256,9 +256,11 @@ def test_legacy_secrets_never_decrypt_or_touch_governed_material(db, store, decr
     assert db.raw(1) == legacy_blob
     decrypts.clear()
     db.touched.clear()
-    fresh = _engine(db)  # no cache: a real decrypt of the legacy blob, as VaultClient.unsecret does per dispatch
+    db.install()._read_cache.clear()  # cold read: a real decrypt of the legacy blob, as a fresh process does
+    fresh = _engine(db)
     assert fresh.get_secrets() == {"keep": "kept"} and fresh.get_hidden_secrets() == {"h": "hidden"}
-    assert decrypts == baseline * 2 and decrypts[0] == len(legacy_blob)  # same ciphertext as before any governed write
+    # one decrypt serves both sections now (process read cache); same ciphertext as before any governed write
+    assert decrypts == baseline and decrypts[0] == len(legacy_blob)
     assert ("data", "project-1:cs") not in db.touched
     assert "x" * 100 not in json.dumps(db.decrypted(1))
 
