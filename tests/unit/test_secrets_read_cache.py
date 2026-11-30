@@ -134,3 +134,33 @@ def test_entry_expires_after_ttl(db, monkeypatch):
     monkeypatch.setattr(database.time, "monotonic", lambda: now + database._READ_CACHE_TTL + 1)  # pylint: disable=W0212
     _engine(db).get_secrets()
     assert db.sessions == sessions + 1
+
+
+def test_full_cache_evicts_one_entry_not_everything(db, monkeypatch):
+    database = db.install()
+    monkeypatch.setattr(database, "_READ_CACHE_MAX", 2)
+    for project_id in (1, 2):
+        _engine(db, project_id).get_secrets()
+    db.keys["project-3"], db.rows["project-3"] = db.keys["project-1"], db.rows["project-1"]
+    _engine(db, 3).get_secrets()
+    assert set(database._read_cache) == {"project-2", "project-3"}  # pylint: disable=W0212
+
+
+def test_expired_entries_are_dropped_on_next_fill(db, monkeypatch):
+    database = db.install()
+    _engine(db, 1).get_secrets()
+    now = database.time.monotonic()
+    monkeypatch.setattr(database.time, "monotonic", lambda: now + database._READ_CACHE_TTL + 1)  # pylint: disable=W0212
+    _engine(db, 2).get_secrets()
+    assert set(database._read_cache) == {"project-2"}  # pylint: disable=W0212
+
+
+def test_other_engines_still_verify_project_with_rpc(db, monkeypatch):
+    _, mock = db.install(), __import__("sys").modules["shared.tools.secret_engines.mock"]
+    engines_pkg = __import__("sys").modules["shared.tools.secret_engines"]
+    calls = []
+    rpc = type("Rpc", (), {"call": type("Call", (), {"project_get_or_404": staticmethod(
+        lambda project_id: calls.append(project_id) or type("P", (), {"id": project_id})())})()})()
+    monkeypatch.setattr(engines_pkg.context, "rpc_manager", rpc, raising=False)
+    assert mock.Engine(project=5).project_id == 5 and calls == [5]
+    assert engines_pkg.get_project_id(5) == 5 and calls == [5, 5]

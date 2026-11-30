@@ -46,13 +46,24 @@ INVALIDATE_EVENT = "secrets_cache_invalidate"
 # Decrypted legacy blobs per db_key; other replicas are told via INVALIDATE_EVENT, TTL bounds a missed event
 _read_cache = {}  # db_key -> (expires_at, data)
 _READ_CACHE_TTL = 5
-_READ_CACHE_MAX = 256
+_READ_CACHE_MAX = 1024
 _write_epochs = {}  # db_key -> local write count; a read that overlaps a write must not fill the cache
 
 
 def invalidate_local(db_key):
     _write_epochs[db_key] = _write_epochs.get(db_key, 0) + 1
     _read_cache.pop(db_key, None)
+
+
+def _store_read_cache(db_key, data):
+    # Constant TTL keeps insertion order == expiry order: drop expired from the front, then the oldest if full
+    now = time.monotonic()
+    while _read_cache:
+        oldest = next(iter(_read_cache))
+        if _read_cache[oldest][0] > now and len(_read_cache) < _READ_CACHE_MAX:
+            break
+        del _read_cache[oldest]
+    _read_cache[db_key] = (now + _READ_CACHE_TTL, data)
 
 
 def _copy(data):
@@ -71,6 +82,8 @@ class GovernedSectionMoved(Exception):
 class Engine(EngineBase):  # pylint: disable=R0902
     """ Engine class """
     # TODO: use project and system schemas here too
+
+    verify_project = False  # _read raises for a project without secrets rows
 
     @property
     def db_key(self):
@@ -164,9 +177,7 @@ class Engine(EngineBase):  # pylint: disable=R0902
             raise RuntimeError(f"No secrets for {db_key}: project not found or not initialized")
         data = json.loads(Fernet(self._unwrap_key(key_obj.data)).decrypt(data_obj.data).decode())
         if _write_epochs.get(db_key, 0) == epoch:
-            if len(_read_cache) >= _READ_CACHE_MAX:
-                _read_cache.clear()
-            _read_cache[db_key] = (time.monotonic() + _READ_CACHE_TTL, data)
+            _store_read_cache(db_key, data)
         return _copy(data)
 
     def get_external_access(self, *args, **kwargs):

@@ -29,12 +29,12 @@ from pylon.core.tools.context import Context as Holder  # pylint: disable=E0401
 from tools import context  # pylint: disable=E0401
 
 
-def get_project_id(project: Any) -> Optional[int]:
+def get_project_id(project: Any, verify: bool = True) -> Optional[int]:
     if project is None:
         return None
-    elif isinstance(project, int) and not isinstance(project, bool):
-        return project  # no RPC: a missing project fails on first secrets read instead
-    elif isinstance(project, str):
+    elif verify is False and isinstance(project, int) and not isinstance(project, bool):
+        return project  # engines that fail loudly on a missing project opt out of the lookup RPC
+    elif isinstance(project, (int, str)):
         project = context.rpc_manager.call.project_get_or_404(project_id=project)
         return project.id
     elif isinstance(project, dict):
@@ -59,6 +59,7 @@ class EngineBase(metaclass=EngineMeta):  # pylint: disable=R0902
         log.info("SecretEngine.__getattr__(%s)", name)
 
     template_node_name = "secret"
+    verify_project = True  # database engine sets False: it raises on first read of a missing project
 
     @classmethod
     def from_project(cls, project, **kwargs):
@@ -71,7 +72,7 @@ class EngineBase(metaclass=EngineMeta):  # pylint: disable=R0902
             **kwargs
     ):
         _ = project, fix_project_auth, kwargs
-        self.project_id = get_project_id(project)
+        self.project_id = get_project_id(project, verify=self.verify_project)
         #
         self.track_used_secrets = track_used_secrets
         self.used_secrets = set()
