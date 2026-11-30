@@ -124,3 +124,13 @@ def test_empty_section_is_cached_per_instance(db):
     engine.get_secrets()
     engine.get_secrets()
     assert db.sessions == sessions
+
+
+def test_entry_expires_after_ttl(db, monkeypatch):
+    database = db.install()
+    _engine(db).get_secrets()
+    sessions = db.sessions
+    now = database.time.monotonic()
+    monkeypatch.setattr(database.time, "monotonic", lambda: now + database._READ_CACHE_TTL + 1)  # pylint: disable=W0212
+    _engine(db).get_secrets()
+    assert db.sessions == sessions + 1

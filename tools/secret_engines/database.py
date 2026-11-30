@@ -28,8 +28,8 @@ here: it would write governed generations into the legacy section, where this ve
 """
 
 import json
+import time
 
-import cachetools  # pylint: disable=E0401
 from cryptography.fernet import Fernet  # pylint: disable=E0401
 from pylon.core.tools import log  # pylint: disable=E0401
 
@@ -44,7 +44,9 @@ LEGACY_GOVERNED_SECTION = "credential_store"  # where governed material lived be
 
 INVALIDATE_EVENT = "secrets_cache_invalidate"
 # Decrypted legacy blobs per db_key; other replicas are told via INVALIDATE_EVENT, TTL bounds a missed event
-_read_cache = cachetools.TTLCache(maxsize=256, ttl=5)
+_read_cache = {}  # db_key -> (expires_at, data)
+_READ_CACHE_TTL = 5
+_READ_CACHE_MAX = 256
 _write_epochs = {}  # db_key -> local write count; a read that overlaps a write must not fill the cache
 
 
@@ -152,8 +154,8 @@ class Engine(EngineBase):  # pylint: disable=R0902
         db_key = self.db_key
         if not fresh:
             cached = _read_cache.get(db_key)
-            if cached is not None:
-                return _copy(cached)
+            if cached is not None and cached[0] > time.monotonic():
+                return _copy(cached[1])
         epoch = _write_epochs.get(db_key, 0)
         with context.db.make_session() as session:
             key_obj = session.query(SecretsKey).get(db_key)
@@ -162,7 +164,9 @@ class Engine(EngineBase):  # pylint: disable=R0902
             raise RuntimeError(f"No secrets for {db_key}: project not found or not initialized")
         data = json.loads(Fernet(self._unwrap_key(key_obj.data)).decrypt(data_obj.data).decode())
         if _write_epochs.get(db_key, 0) == epoch:
-            _read_cache[db_key] = data
+            if len(_read_cache) >= _READ_CACHE_MAX:
+                _read_cache.clear()
+            _read_cache[db_key] = (time.monotonic() + _READ_CACHE_TTL, data)
         return _copy(data)
 
     def get_external_access(self, *args, **kwargs):
