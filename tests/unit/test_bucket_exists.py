@@ -11,6 +11,9 @@ import pytest
 
 libcloud = pytest.importorskip("libcloud")
 botocore_exceptions = pytest.importorskip("botocore.exceptions")
+# Other tests register a fake `libcloud` module; the real package has a version.
+if not hasattr(libcloud, "__version__"):
+    pytest.skip("libcloud is replaced by a test fake in this session", allow_module_level=True)
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from fixtures._module_loader import load_file_as_module  # noqa: E402  pylint: disable=C0413
@@ -25,7 +28,7 @@ MISSING = ["alph", "alpha22", "beta", "p--70.alpha", ""]
 
 
 def _stub(name, **attrs):
-    mod = sys.modules.get(name) or types.ModuleType(name)
+    mod = types.ModuleType(name)
     for key, value in attrs.items():
         setattr(mod, key, value)
     sys.modules[name] = mod
@@ -33,6 +36,19 @@ def _stub(name, **attrs):
 
 
 def _load_engines():
+    # The stubs only live while the engines import; other tests' pylon/tools stubs are put back.
+    saved = {k: sys.modules.get(k) for k in ("pylon", "pylon.core", "pylon.core.tools", "tools")}
+    try:
+        return _load_engines_stubbed()
+    finally:
+        for key, mod in saved.items():
+            if mod is None:
+                sys.modules.pop(key, None)
+            else:
+                sys.modules[key] = mod
+
+
+def _load_engines_stubbed():
     if f"{PKG}.tools.minio_client" in sys.modules:
         return (sys.modules[f"{PKG}.tools.storage_engines.libcloud"],
                 sys.modules[f"{PKG}.tools.storage_engines.filesystem"],
@@ -80,20 +96,22 @@ def _libcloud_engine(root, project_id, encoder):
     from libcloud.storage.providers import get_driver  # pylint: disable=C0415
     from libcloud.storage.types import Provider  # pylint: disable=C0415
 
-    engine = object.__new__(lc_mod.EngineBase)
+    class _Engine(lc_mod.EngineBase):
+        bucket_prefix = f"p--{project_id}."
+
+    engine = object.__new__(_Engine)
     engine.storage_libcloud_encoder = encoder
     engine.driver = get_driver(Provider.LOCAL)(str(root))
-    type(engine).bucket_prefix = property(lambda self: f"p--{self._pid}.")
-    engine._pid = project_id  # pylint: disable=W0201
     return engine
 
 
 def _fs_engine(root, project_id, encoder):
-    engine = object.__new__(fs_mod.EngineBase)
+    class _Engine(fs_mod.EngineBase):
+        bucket_prefix = f"p--{project_id}."
+
+    engine = object.__new__(_Engine)
     engine.storage_filesystem_encoder = encoder
     engine.bucket_path = str(root)
-    type(engine).bucket_prefix = property(lambda self: f"p--{self._pid}.")
-    engine._pid = project_id  # pylint: disable=W0201
     return engine
 
 
@@ -184,3 +202,20 @@ def test_s3_parity():
 def test_s3_reraises_non_missing(code):
     with pytest.raises(botocore_exceptions.ClientError):
         _s3_client(_FakeS3([], fail_code=code)).bucket_exists("alpha")
+
+
+@pytest.mark.unit
+def test_libcloud_create_bucket_tolerates_a_parallel_create(tmp_path):
+    from libcloud.storage.types import ContainerAlreadyExistsError, ContainerDoesNotExistError  # pylint: disable=C0415
+
+    engine = _libcloud_engine(tmp_path, 7, "base64")
+
+    def missing(_key):
+        raise ContainerDoesNotExistError(value="", driver=None, container_name="x")
+
+    def lost_race(_key):
+        raise ContainerAlreadyExistsError(value="", driver=None, container_name="x")
+
+    engine.driver.get_container = missing
+    engine.driver.create_container = lost_race
+    assert engine.create_bucket("alpha") == {"Location": "/p--7.alpha"}
