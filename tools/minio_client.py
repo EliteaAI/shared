@@ -86,6 +86,15 @@ class MinioClientABC(ABC, EventManagerMixin):
             if each["Name"].startswith(self.bucket_prefix)
         ]
 
+    def bucket_exists(self, bucket: str) -> bool:
+        try:
+            self.s3_client.head_bucket(Bucket=self.format_bucket_name(bucket))
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") in ("404", "NoSuchBucket", "NotFound"):
+                return False
+            raise
+        return True
+
     def create_bucket(self, bucket: str, bucket_type=None, retention_days: Optional[int] = None) -> dict:
         response = None
         try:

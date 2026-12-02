@@ -25,7 +25,7 @@ import base64
 import datetime
 from typing import Optional
 
-from libcloud.storage.types import Provider  # pylint: disable=E0401
+from libcloud.storage.types import Provider, ContainerDoesNotExistError  # pylint: disable=E0401
 from libcloud.storage.providers import get_driver  # pylint: disable=E0401
 
 from pylon.core.tools import log  # pylint: disable=E0401,E0611
@@ -209,6 +209,18 @@ class EngineBase(ManualCleanupMixin, metaclass=EngineMeta):
                 result.append(name.replace(self.bucket_prefix, "", 1))
         #
         return result
+
+    def bucket_exists(self, bucket) -> bool:
+        bucket_key = fs_encode_name(
+            name=self.format_bucket_name(bucket),
+            kind="bucket",
+            encoder=self.storage_libcloud_encoder,
+        )
+        try:
+            self.driver.get_container(bucket_key)
+        except ContainerDoesNotExistError:
+            return False
+        return True
 
     def list_all_buckets_by_project(self):
         """Batch path lives here only: filesystem.EngineBase has no ManualCleanupMixin to batch for."""
