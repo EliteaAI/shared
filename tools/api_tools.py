@@ -127,7 +127,7 @@ def get(project_id: Optional[int], args: dict, data_model,
 def upload_file_base(bucket: str, data: bytes, file_name: str, client, create_if_not_exists: bool = True) -> None:
     # avoid using this, try MinioClient instead
     if create_if_not_exists:
-        if bucket not in client.list_bucket():
+        if not client.bucket_exists(bucket):
             bucket_type = 'system' if bucket in ('tasks', 'tests') else 'local'
             client.create_bucket(bucket=bucket, bucket_type=bucket_type)
     client.upload_file(bucket, data, file_name)
