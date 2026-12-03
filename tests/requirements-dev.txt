@@ -6,3 +6,7 @@ jinja2>=3.0.0
 # the secret-store tests drive the real hvac client through a requests transport fake
 requests>=2.31.0
 hvac==1.1.1
+# the bucket_exists parity tests run the real libcloud LOCAL driver and the S3 client's error type
+apache-libcloud>=3.8.0
+fasteners>=0.18  # the LOCAL driver imports it
+boto3>=1.34.0

@@ -161,6 +161,16 @@ class EngineBase(metaclass=EngineMeta):  # pylint: disable=R0902
         #
         return result
 
+    def bucket_exists(self, bucket) -> bool:
+        return os.path.isdir(os.path.join(
+            self.bucket_path,
+            fs_encode_name(
+                name=self.format_bucket_name(bucket),
+                kind="bucket",
+                encoder=self.storage_filesystem_encoder,
+            ),
+        ))
+
     def create_bucket(self, bucket, bucket_type=None, retention_days=None) -> dict:
         bucket_name = self.format_bucket_name(bucket)
         path = os.path.join(

@@ -23,6 +23,8 @@ def _install_fake_libcloud():
     types_mod = types.ModuleType("libcloud.storage.types")
     providers_mod = types.ModuleType("libcloud.storage.providers")
     types_mod.Provider = types.SimpleNamespace()
+    types_mod.ContainerDoesNotExistError = type("ContainerDoesNotExistError", (Exception,), {})
+    types_mod.ContainerAlreadyExistsError = type("ContainerAlreadyExistsError", (Exception,), {})
     providers_mod.get_driver = lambda *a, **kw: None
     sys.modules["libcloud"] = types.ModuleType("libcloud")
     sys.modules["libcloud.storage"] = types.ModuleType("libcloud.storage")
