@@ -219,3 +219,44 @@ def test_libcloud_create_bucket_tolerates_a_parallel_create(tmp_path):
     engine.driver.get_container = missing
     engine.driver.create_container = lost_race
     assert engine.create_bucket("alpha") == {"Location": "/p--7.alpha"}
+
+
+def _legacy_list_bucket(engine):
+    # The pre-#7882 walk: every container, decode, filter by prefix.
+    result = []
+    for item in engine.driver.iterate_containers():
+        try:
+            name = lc_mod.fs_decode_name(name=item.name, kind="bucket", encoder=engine.storage_libcloud_encoder)
+        except Exception:  # pylint: disable=W0703
+            continue
+        if name.startswith(engine.bucket_prefix):
+            result.append(name.replace(engine.bucket_prefix, "", 1))
+    return result
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("encoder", ["base64", "base32", None])
+def test_libcloud_prefix_scan_matches_full_walk(tmp_path, encoder):
+    # Project ids whose prefixes share leading characters (1, 10, 11, 100, 7 vs 70...) plus
+    # names whose encoding is not on a block boundary, stray files and undecodable entries.
+    ids = [1, 2, 7, 10, 11, 70, 100, 101, 1000, 9000001]
+    names = ["a", "ab", "abc", "tasks", "attachments", "my.bucket", "ünï", "x" * 40]
+    engines = {pid: _libcloud_engine(tmp_path, pid, encoder) for pid in ids}
+    for engine in engines.values():
+        for name in names:
+            _create(engine, name)
+    (tmp_path / "not-a-bucket-file").write_text("x")
+    (tmp_path / "!!undecodable!!").mkdir()
+    own_file = lc_mod.fs_encode_name(name="p--7.file", kind="bucket", encoder=encoder)
+    (tmp_path / own_file).write_text("x")  # a file, not a directory: never a bucket
+    for pid, engine in engines.items():
+        assert sorted(engine.list_bucket()) == sorted(_legacy_list_bucket(engine)) == sorted(names), pid
+
+
+@pytest.mark.unit
+def test_libcloud_unknown_encoder_falls_back_to_full_walk(tmp_path):
+    engine = _libcloud_engine(tmp_path, 7, None)
+    _create(engine, "alpha")
+    engine.storage_libcloud_encoder = "something-else"
+    assert engine._encoded_prefix() is None  # pylint: disable=W0212
+    assert engine.list_bucket() == _legacy_list_bucket(engine)
