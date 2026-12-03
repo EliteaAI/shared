@@ -194,13 +194,36 @@ class EngineBase(ManualCleanupMixin, metaclass=EngineMeta):
             #
             return meta_obj.data
 
+    def _encoded_prefix(self):
+        """Leading characters every encoded name of this project's buckets shares, or None if unknown."""
+        prefix = self.bucket_prefix.encode()
+        encoder = self.storage_libcloud_encoder
+        if encoder is None:
+            return self.bucket_prefix
+        if encoder == "base64":
+            return base64.urlsafe_b64encode(prefix).decode()[:len(prefix) * 8 // 6]
+        if encoder == "base32":
+            return base64.b32encode(prefix).decode()[:len(prefix) * 8 // 5]
+        return None
+
     def list_bucket(self):
         result = []
         #
-        for item in self.driver.iterate_containers():
+        base_path = getattr(self.driver, "base_path", None)  # LOCAL driver only
+        encoded_prefix = self._encoded_prefix() if base_path else None
+        if encoded_prefix is not None:
+            # One directory read; only names that can belong to this project are decoded and checked.
+            names = [
+                entry.name for entry in os.scandir(base_path)
+                if entry.name.startswith(encoded_prefix) and entry.is_dir()
+            ]
+        else:
+            names = [item.name for item in self.driver.iterate_containers()]
+        #
+        for item_name in names:
             try:
                 name = fs_decode_name(
-                    name=item.name,
+                    name=item_name,
                     kind="bucket",
                     encoder=self.storage_libcloud_encoder,
                 )
