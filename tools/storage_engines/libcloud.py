@@ -255,7 +255,7 @@ class EngineBase(ManualCleanupMixin, metaclass=EngineMeta):
         return True
 
     def list_all_buckets_by_project(self, pause=None, chunk=1000):
-        """Batch path lives here only: filesystem.EngineBase has no ManualCleanupMixin to batch for."""
+        """File-system only (safe on a native thread). filesystem.EngineBase has no ManualCleanupMixin to batch for."""
         result = {}
         #
         base_path = getattr(self.driver, "base_path", None)  # LOCAL driver: one scandir, no stat per entry
@@ -571,7 +571,7 @@ class EngineBase(ManualCleanupMixin, metaclass=EngineMeta):
         return saved
 
     def measure_bucket(self, bucket, chunk=100, pause=None):
-        """(size, file_count) of one bucket; calls pause() every `chunk` directory entries so the hub can run."""
+        """(size, file_count) of one bucket. File-system only (safe on a native thread); pause() every `chunk` entries."""
         bucket_key = fs_encode_name(
             name=self.format_bucket_name(bucket),
             kind="bucket",

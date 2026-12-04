@@ -73,7 +73,7 @@ def test_stored_sizes_skip_unmeasured_and_clamp():
 def _load_rpc():
     """storage_sizes.measure_project with its pylon/tools/gevent imports stubbed."""
     stubs = {
-        "gevent": types.SimpleNamespace(sleep=lambda *_: None),
+        "gevent": types.SimpleNamespace(sleep=lambda *_: None, get_hub=None),
         "sqlalchemy": types.SimpleNamespace(text=lambda s: s),
         "pylon.core.tools": types.SimpleNamespace(log=types.SimpleNamespace(warning=lambda *a: None, info=lambda *a: None),
                                                   web=types.SimpleNamespace(rpc=lambda *a, **k: (lambda f: f))),
@@ -109,7 +109,7 @@ def test_measure_project_saves_each_bucket_and_survives_failures():
         def get_size_rev(self, bucket):
             return 0
 
-        def measure_bucket(self, bucket, chunk, pause):
+        def measure_bucket(self, bucket):
             if bucket == "bad":
                 raise OSError("gone")
             return (len(bucket), 1)
@@ -121,7 +121,7 @@ def test_measure_project_saves_each_bucket_and_survives_failures():
             return set(sizes)
 
     buckets = ["b0", "bad", "b1", "dbfail", "b2"]
-    done, errors = rpc.measure_project(_Engine(), buckets, pause=lambda: pauses.append(1))
+    done, errors = rpc.measure_project(_Engine(), buckets, pause=lambda: pauses.append(1), run=lambda f, *a: f(*a))
     assert (done, errors) == (3, 2)
     assert saved == [{"b0": (2, 1)}, {"b1": (2, 1)}, {"b2": (2, 1)}]  # a failed save doesn't drop the rest
     assert len(pauses) == 5
@@ -136,7 +136,7 @@ def test_measure_project_rescans_when_a_write_overlaps_and_gives_up_after_three(
         def get_size_rev(self, bucket):
             return scans[bucket]
 
-        def measure_bucket(self, bucket, chunk, pause):
+        def measure_bucket(self, bucket):
             scans[bucket] += 1  # stands in for an upload landing during every scan
             return (1, 1)
 
@@ -145,7 +145,7 @@ def test_measure_project_rescans_when_a_write_overlaps_and_gives_up_after_three(
             ok = bucket == "once" and scans["once"] >= 2
             return {bucket} if ok else set()
 
-    done, errors = rpc.measure_project(_Engine(), ["once", "busy"], pause=lambda: None)
+    done, errors = rpc.measure_project(_Engine(), ["once", "busy"], pause=lambda: None, run=lambda f, *a: f(*a))
     assert (done, errors) == (1, 0)
     assert scans == {"once": 2, "busy": 3}
 
@@ -365,3 +365,58 @@ def _orm_model(table):
     reg.map_imperatively(_Meta, table)
     _Meta.__table__ = table
     return _Meta
+
+
+@pytest.mark.unit
+def test_measure_project_sends_only_the_scan_through_run():
+    rpc = _load_rpc()
+    through_run, direct = [], []
+
+    class _Engine:
+        def get_size_rev(self, bucket):
+            direct.append("rev")
+            return 0
+
+        def measure_bucket(self, bucket):
+            return (1, 1)
+
+        def save_bucket_sizes(self, sizes, expected_revs=None):
+            direct.append("save")
+            return set(sizes)
+
+    def run(fn, *args):
+        through_run.append(fn.__name__)
+        return fn(*args)
+
+    rpc.measure_project(_Engine(), ["a", "b"], pause=lambda: None, run=run)
+    assert through_run == ["measure_bucket", "measure_bucket"]  # never the database calls
+    assert direct == ["rev", "save", "rev", "save"]
+
+
+@pytest.mark.unit
+def test_in_thread_runs_inline_without_gevent_patching():
+    rpc = _load_rpc()
+    assert rpc.in_thread(lambda a, b=0: a + b, 2, b=3) == 5
+
+
+@pytest.mark.unit
+def test_a_scan_timeout_stops_the_project_instead_of_counting_an_error():
+    rpc = _load_rpc()
+
+    class _Engine:
+        def get_size_rev(self, bucket):
+            return 0
+
+        def measure_bucket(self, bucket):
+            return (1, 1)
+
+        def save_bucket_sizes(self, sizes, expected_revs=None):
+            return set(sizes)
+
+    def run(fn, *args):
+        if args == ("stuck",):
+            raise rpc.ScanTimeout("measure_bucket('stuck',) took over 600s")
+        return fn(*args)
+
+    with pytest.raises(rpc.ScanTimeout):
+        rpc.measure_project(_Engine(), ["a", "stuck", "never"], pause=lambda: None, run=run)
