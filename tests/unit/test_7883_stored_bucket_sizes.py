@@ -106,21 +106,48 @@ def test_measure_project_saves_each_bucket_and_survives_failures():
     saved, pauses = [], []
 
     class _Engine:
+        def get_size_rev(self, bucket):
+            return 0
+
         def measure_bucket(self, bucket, chunk, pause):
             if bucket == "bad":
                 raise OSError("gone")
             return (len(bucket), 1)
 
-        def save_bucket_sizes(self, sizes):
+        def save_bucket_sizes(self, sizes, expected_revs=None):
             if "dbfail" in sizes:
                 raise RuntimeError("db down")
             saved.append(dict(sizes))
+            return set(sizes)
 
     buckets = ["b0", "bad", "b1", "dbfail", "b2"]
     done, errors = rpc.measure_project(_Engine(), buckets, pause=lambda: pauses.append(1))
     assert (done, errors) == (3, 2)
     assert saved == [{"b0": (2, 1)}, {"b1": (2, 1)}, {"b2": (2, 1)}]  # a failed save doesn't drop the rest
     assert len(pauses) == 5
+
+
+@pytest.mark.unit
+def test_measure_project_rescans_when_a_write_overlaps_and_gives_up_after_three():
+    rpc = _load_rpc()
+    scans = {"busy": 0, "once": 0}
+
+    class _Engine:
+        def get_size_rev(self, bucket):
+            return scans[bucket]
+
+        def measure_bucket(self, bucket, chunk, pause):
+            scans[bucket] += 1  # stands in for an upload landing during every scan
+            return (1, 1)
+
+        def save_bucket_sizes(self, sizes, expected_revs=None):
+            bucket = next(iter(sizes))
+            ok = bucket == "once" and scans["once"] >= 2
+            return {bucket} if ok else set()
+
+    done, errors = rpc.measure_project(_Engine(), ["once", "busy"], pause=lambda: None)
+    assert (done, errors) == (1, 0)
+    assert scans == {"once": 2, "busy": 3}
 
 
 # ---- SQL: runs only where Postgres is reachable -------------------------------------------------
@@ -168,8 +195,9 @@ def test_delta_keeps_tags_and_lifecycle(pg_engine, tmp_path):
     eng.add_bucket_size_delta("b", 100)
     eng.add_bucket_size_delta("b", 50)
     eng.add_bucket_size_delta("b", -30)
-    assert _row(engine_db, table, key) == {"tags": {"type": "local", "is_pinned": "true"}, "lifecycle": 30,
-                                           "size": 120, "size_updated_at": "t"}
+    row = _row(engine_db, table, key)
+    assert row == {"tags": {"type": "local", "is_pinned": "true"}, "lifecycle": 30,
+                   "size": 120, "size_updated_at": "t", "size_rev": 3}
 
 
 @pytest.mark.unit
@@ -264,3 +292,76 @@ def test_list_all_buckets_by_project_scan_matches_driver_walk(tmp_path, encoder)
     slow = eng.list_all_buckets_by_project()
     assert {k: sorted(v) for k, v in fast.items()} == {k: sorted(v) for k, v in slow.items()}
     assert sorted(fast) == ["1", "100", "7", "70"] and pauses
+
+
+@pytest.mark.unit
+def test_measure_yields_inside_one_flat_directory(tmp_path):
+    engine = _engine(tmp_path, 7, "base64")
+    tbe._create(engine, "flat")  # pylint: disable=W0212
+    bucket_dir = tmp_path / lc_mod.fs_encode_name(name="p--7.flat", kind="bucket", encoder="base64")
+    for i in range(1000):
+        (bucket_dir / f"f{i}").write_bytes(b"x")
+    calls = []
+    assert engine.measure_bucket("flat", chunk=100, pause=lambda: calls.append(1)) == (1000, 1000)
+    assert len(calls) == 10  # every 100 entries while reading the one directory
+
+
+@pytest.mark.unit
+def test_save_is_refused_when_a_write_overlapped_the_scan(pg_engine, tmp_path):
+    engine_db, table = pg_engine
+    eng = _engine(tmp_path, 7, "base64")
+    eng._load_meta = lambda bucket: _row(engine_db, table, eng._meta_key(bucket))  # pylint: disable=W0212
+    eng.save_bucket_sizes({"b": (100, 1)})
+    rev = eng.get_size_rev("b")
+    eng.add_bucket_size_delta("b", 50)  # an upload while the job scans
+    assert eng.save_bucket_sizes({"b": (100, 1)}, expected_revs={"b": rev}) == set()
+    assert _row(engine_db, table, eng._meta_key("b"))["size"] == 150  # pylint: disable=W0212
+    rev = eng.get_size_rev("b")
+    assert eng.save_bucket_sizes({"b": (150, 2)}, expected_revs={"b": rev}) == {"b"}
+
+
+@pytest.mark.unit
+def test_tag_and_retention_edits_keep_the_live_size(pg_engine, tmp_path, monkeypatch):
+    engine_db, table = pg_engine
+    eng = _engine(tmp_path, 7, "base64")
+    key = eng._meta_key("b")  # pylint: disable=W0212
+    eng.save_bucket_sizes({"b": (100, 1)})
+    snapshot = _row(engine_db, table, key)  # what a tag edit read before the upload
+    eng.add_bucket_size_delta("b", 25)
+    monkeypatch.setattr(lc_mod, "StorageMeta", _orm_model(table), raising=True)
+    monkeypatch.setattr(eng, "_load_meta", lambda bucket: dict(snapshot), raising=False)
+    eng.set_bucket_tags("b", {"is_pinned": "true"})  # writes back the stale snapshot plus the tag
+    row = _row(engine_db, table, key)
+    assert row["size"] == 125 and row["tags"] == {"is_pinned": "true"}
+    monkeypatch.setattr(eng, "_load_meta", lambda bucket: _row(engine_db, table, key), raising=False)
+    eng.configure_bucket_lifecycle("b", 7)
+    row = _row(engine_db, table, key)
+    assert row["size"] == 125 and row["tags"] == {"is_pinned": "true"} and row["lifecycle"] == 7
+
+
+@pytest.mark.unit
+def test_new_bucket_starts_measured_and_counts_uploads(pg_engine, tmp_path, monkeypatch):
+    engine_db, table = pg_engine
+    eng = _engine(tmp_path, 7, "base64")
+    monkeypatch.setattr(lc_mod, "StorageMeta", _orm_model(table), raising=True)
+    eng.create_bucket("fresh")
+    row = _row(engine_db, table, eng._meta_key("fresh"))  # pylint: disable=W0212
+    assert (row["size"], row["file_count"]) == (0, 0) and row["size_updated_at"]
+    eng.add_bucket_size_delta("fresh", 300)
+    assert eng.get_stored_sizes(["fresh"], metas={"fresh": _row(engine_db, table, eng._meta_key("fresh"))})["fresh"]["size"] == 300  # pylint: disable=W0212
+    eng.create_bucket("fresh")  # already exists: the stored size is not reset
+    assert _row(engine_db, table, eng._meta_key("fresh"))["size"] == 300  # pylint: disable=W0212
+
+
+def _orm_model(table):
+    """Declarative model over the throwaway table, for code paths that use the ORM."""
+    from sqlalchemy.orm import registry  # pylint: disable=C0415
+    reg = registry()
+
+    class _Meta:  # pylint: disable=R0903
+        def __init__(self, id, data):  # pylint: disable=W0622
+            self.id, self.data = id, data
+
+    reg.map_imperatively(_Meta, table)
+    _Meta.__table__ = table
+    return _Meta

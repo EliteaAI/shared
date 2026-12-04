@@ -11,7 +11,8 @@ from tools import db  # pylint: disable=E0401
 
 from ..tools.minio_client import MinioClient
 
-FILES_PER_YIELD = 500
+ENTRIES_PER_YIELD = 100
+MEASURE_ATTEMPTS = 3
 LOCK_KEY = 788_302_001  # any constant unique among this platform's advisory locks
 LOCK = text("SELECT pg_try_advisory_lock(:key)")
 UNLOCK = text("SELECT pg_advisory_unlock(:key)")
@@ -26,10 +27,16 @@ def measure_project(engine, buckets, pause=_pause):
     done = errors = 0
     for bucket in buckets:
         try:
-            measured = engine.measure_bucket(bucket, chunk=FILES_PER_YIELD, pause=pause)
-            # Saved at once: an upload's delta is lost only if it lands during this one bucket's walk.
-            engine.save_bucket_sizes({bucket: measured})
-            done += 1
+            for _ in range(MEASURE_ATTEMPTS):
+                rev = engine.get_size_rev(bucket)
+                measured = engine.measure_bucket(bucket, chunk=ENTRIES_PER_YIELD, pause=pause)
+                # Saved only if no upload or delete changed the size during the scan; otherwise scan again.
+                if bucket in engine.save_bucket_sizes({bucket: measured}, expected_revs={bucket: rev}):
+                    done += 1
+                    break
+                pause()
+            else:
+                log.info("Storage sizes: %s kept changing, left to its live updates", bucket)
         except Exception as e:  # pylint: disable=W0703
             errors += 1
             log.warning("Storage sizes: failed to measure %s: %s", bucket, e)
