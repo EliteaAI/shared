@@ -420,3 +420,31 @@ def test_a_scan_timeout_stops_the_project_instead_of_counting_an_error():
 
     with pytest.raises(rpc.ScanTimeout):
         rpc.measure_project(_Engine(), ["a", "stuck", "never"], pause=lambda: None, run=run)
+
+
+@pytest.mark.unit
+def test_remove_bucket_deletes_its_meta_row_so_a_namesake_starts_clean(pg_engine, tmp_path, monkeypatch):
+    # Before #7883-2 the row delete was never committed: a recreated bucket inherited old tags, retention and size.
+    engine_db, table = pg_engine
+    eng = _engine(tmp_path, 7, "base64")
+    eng.project = {"id": 7}
+    eng.event_manager = types.SimpleNamespace(fire_event=lambda *a, **k: None)
+    eng.integration_id, eng.is_local = None, True
+    monkeypatch.setattr(lc_mod, "StorageMeta", _orm_model(table), raising=True)
+    eng.create_bucket("again", bucket_type="local", retention_days=30)
+    _put(eng, "again", "f.bin", b"x" * 900)
+    eng.add_bucket_size_delta("again", 900)
+    eng.set_bucket_tags("again", {"is_pinned": "true"})
+    key = eng._meta_key("again")  # pylint: disable=W0212
+    assert _row(engine_db, table, key)["size"] == 900
+
+    eng.remove_bucket("again")
+    with engine_db.connect() as conn:
+        assert conn.execute(table.select().where(table.c.id == key)).fetchall() == []
+    other = eng._meta_key("untouched")  # pylint: disable=W0212
+    eng.save_bucket_sizes({"untouched": (5, 1)})
+
+    eng.create_bucket("again")
+    row = _row(engine_db, table, key)
+    assert row["size"] == 0 and "tags" not in row and "lifecycle" not in row
+    assert _row(engine_db, table, other)["size"] == 5  # only the removed bucket's row went
