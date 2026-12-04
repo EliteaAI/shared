@@ -14,6 +14,12 @@ def space_monitor(f):
         size_before = client.get_file_size(bucket, filename)
         result = f(*args, **kwargs)
         size_after = client.get_file_size(bucket, filename)
+        add_delta = getattr(client, 'add_bucket_size_delta', None)
+        if add_delta is not None and size_after != size_before and not getattr(client, '_skip_size_delta', False):
+            try:
+                add_delta(bucket, size_after - size_before)
+            except Exception as e:  # pylint: disable=W0703
+                log.warning('Failed to update stored bucket size for %s: %s', bucket, e)  # nightly job corrects it
         payload = {
             'project_id': client.project['id'] if client.project else None,
             'current_delta': size_after - size_before, 

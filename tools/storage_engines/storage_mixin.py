@@ -26,13 +26,23 @@ class ManualCleanupMixin:
         Remove multiple files from a bucket.
         Subclasses can override for native bulk delete support.
         """
-        removed = 0
-        for file_name in file_names:
-            try:
-                self.remove_file(bucket, file_name)
-                removed += 1
-            except Exception as e:
-                log.error(f"Failed to delete file {file_name}: {e}")
+        removed = freed = 0
+        self._skip_size_delta = True  # one stored-size update per batch, not per file
+        try:
+            for file_name in file_names:
+                try:
+                    get_size = getattr(self, "get_file_size", None)
+                    file_size = get_size(bucket, file_name) if get_size is not None else 0
+                    self.remove_file(bucket, file_name)
+                    removed += 1
+                    freed += file_size
+                except Exception as e:
+                    log.error(f"Failed to delete file {file_name}: {e}")
+        finally:
+            self._skip_size_delta = False
+        apply_delta = getattr(self, "_apply_size_delta", None)
+        if freed and apply_delta is not None:
+            apply_delta(bucket, -freed)
         return removed
 
     def cleanup_expired_files(self, bucket, meta=None):

@@ -307,6 +307,12 @@ class Module(module.ModuleModel):
                     'cron': '0 12 * * 0',
                     'active': True
                 })
+                self.context.rpc_manager.timeout(5).scheduling_create_if_not_exists({
+                    'rpc_func': 'shared_storage_sizes',
+                    'name': 'Storage Bucket Sizes',
+                    'cron': '17 2 * * *',
+                    'active': True
+                })
             else:
                 log.debug(f"Storage engine is '{c.STORAGE_ENGINE}', skipping retention cleanup task registration")
         except:
