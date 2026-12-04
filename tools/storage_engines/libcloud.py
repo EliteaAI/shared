@@ -213,10 +213,8 @@ class EngineBase(ManualCleanupMixin, metaclass=EngineMeta):
         encoded_prefix = self._encoded_prefix() if base_path else None
         if encoded_prefix is not None:
             # One directory read; only names that can belong to this project are decoded and checked.
-            names = [
-                entry.name for entry in os.scandir(base_path)
-                if entry.name.startswith(encoded_prefix) and entry.is_dir()
-            ]
+            with os.scandir(base_path) as entries:
+                names = [entry.name for entry in entries if entry.name.startswith(encoded_prefix) and entry.is_dir()]
         else:
             names = [item.name for item in self.driver.iterate_containers()]
         #
@@ -247,14 +245,28 @@ class EngineBase(ManualCleanupMixin, metaclass=EngineMeta):
             return False
         return True
 
-    def list_all_buckets_by_project(self):
+    def list_all_buckets_by_project(self, pause=None, chunk=1000):
         """Batch path lives here only: filesystem.EngineBase has no ManualCleanupMixin to batch for."""
         result = {}
         #
-        for item in self.driver.iterate_containers():
+        base_path = getattr(self.driver, "base_path", None)  # LOCAL driver: one scandir, no stat per entry
+        if base_path:
+            names = []
+            with os.scandir(base_path) as entries:
+                for i, entry in enumerate(entries, 1):
+                    if entry.is_dir():
+                        names.append(entry.name)
+                    if pause is not None and i % chunk == 0:
+                        pause()
+        else:
+            names = [item.name for item in self.driver.iterate_containers()]
+        #
+        for i, item_name in enumerate(names, 1):
+            if pause is not None and i % chunk == 0:
+                pause()
             try:
                 name = fs_decode_name(
-                    name=item.name,
+                    name=item_name,
                     kind="bucket",
                     encoder=self.storage_libcloud_encoder,
                 )
@@ -413,8 +425,12 @@ class EngineBase(ManualCleanupMixin, metaclass=EngineMeta):
         self.driver.delete_object(obj)
 
     def remove_bucket(self, bucket):
-        for file_obj in self.list_files(bucket):
-            self.remove_file(bucket, file_obj["name"])
+        self._skip_size_delta = True  # the bucket's meta row is deleted below
+        try:
+            for file_obj in self.list_files(bucket):
+                self.remove_file(bucket, file_obj["name"])
+        finally:
+            self._skip_size_delta = False
         #
         bucket_name = self.format_bucket_name(bucket)
         bucket_key = fs_encode_name(
@@ -453,6 +469,98 @@ class EngineBase(ManualCleanupMixin, metaclass=EngineMeta):
             total_size += file_obj["size"]
         #
         return total_size
+
+    def _meta_key(self, bucket):
+        return fs_encode_name(
+            name=self.format_bucket_name(bucket),
+            kind="meta",
+            encoder=self.storage_libcloud_encoder,
+        )
+
+    def get_stored_sizes(self, buckets, metas=None):
+        """Measured sizes {bucket: {"size", "file_count", "size_updated_at"}}; unmeasured buckets are left out."""
+        metas = metas if metas is not None else self.load_metas(buckets)
+        result = {}
+        for bucket in buckets:
+            meta = metas.get(bucket) or {}
+            if not meta.get("size_updated_at"):
+                continue  # not measured yet: callers report it as unknown
+            result[bucket] = {
+                "size": max(int(meta.get("size") or 0), 0),
+                "file_count": meta.get("file_count"),
+                "size_updated_at": meta.get("size_updated_at"),
+            }
+        return result
+
+    def add_bucket_size_delta(self, bucket, delta):
+        """Atomic in SQL so a concurrent tag or retention edit is never overwritten."""
+        if not delta:
+            return
+        from sqlalchemy import func, cast, update, BigInteger  # pylint: disable=C0415,E0401
+        from sqlalchemy.dialects.postgresql import JSONB  # pylint: disable=C0415,E0401
+        table = StorageMeta.__table__
+        data = cast(table.c.data, JSONB)
+        size = func.coalesce(cast(data["size"].astext, BigInteger), 0) + int(delta)
+        new_data = cast(func.jsonb_set(data, "{size}", func.to_jsonb(func.greatest(size, 0))), table.c.data.type)
+        # Without a measured baseline a delta would be a guess; the job measures the bucket first.
+        stmt = update(table).where(table.c.id == self._meta_key(bucket)).where(
+            data.has_key("size_updated_at")).values(data=new_data)
+        with context.db.make_session() as session:
+            session.execute(stmt)
+            session.commit()
+
+    def _apply_size_delta(self, bucket, delta):
+        try:
+            self.add_bucket_size_delta(bucket, delta)
+        except Exception as e:  # pylint: disable=W0703
+            log.warning("Failed to update stored bucket size for %s: %s", bucket, e)  # nightly job corrects it
+
+    def save_bucket_sizes(self, sizes):
+        """Write measured {bucket: (size, file_count)}; only the size keys of each row change."""
+        if not sizes:
+            return
+        from sqlalchemy import bindparam, cast  # pylint: disable=C0415,E0401
+        from sqlalchemy.dialects.postgresql import JSONB, insert  # pylint: disable=C0415,E0401
+        table = StorageMeta.__table__
+        now = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
+        with context.db.make_session() as session:
+            for bucket, (size, file_count) in sizes.items():
+                patch = {"size": int(size), "file_count": int(file_count), "size_updated_at": now}
+                patch_param = bindparam(None, patch, type_=JSONB, unique=True)
+                merged = cast(cast(table.c.data, JSONB).op("||")(patch_param), table.c.data.type)
+                stmt = insert(table).values(id=self._meta_key(bucket), data=patch)
+                session.execute(stmt.on_conflict_do_update(index_elements=[table.c.id], set_={"data": merged}))
+            session.commit()
+
+    def measure_bucket(self, bucket, chunk=500, pause=None):
+        """(size, file_count) of one bucket; calls pause() every `chunk` files so the hub can run."""
+        bucket_key = fs_encode_name(
+            name=self.format_bucket_name(bucket),
+            kind="bucket",
+            encoder=self.storage_libcloud_encoder,
+        )
+        base_path = getattr(self.driver, "base_path", None)
+        total = count = 0
+        if base_path:
+            # Same files the LOCAL driver lists (its .lock/.hash folders skipped), one stat each.
+            for folder, subfolders, files in os.walk(os.path.join(base_path, bucket_key)):
+                subfolders[:] = [d for d in subfolders if d not in (".lock", ".hash")]
+                for name in files:
+                    try:
+                        total += os.stat(os.path.join(folder, name)).st_size
+                    except FileNotFoundError:
+                        continue
+                    count += 1
+                    if pause is not None and count % chunk == 0:
+                        pause()
+            return total, count
+        container = self.driver.get_container(bucket_key)
+        for obj in self.driver.iterate_container_objects(container):
+            total += obj.size
+            count += 1
+            if pause is not None and count % chunk == 0:
+                pause()
+        return total, count
 
     def get_file_size(self, bucket, filename):
         bucket_name = self.format_bucket_name(bucket)
@@ -554,6 +662,7 @@ class EngineBase(ManualCleanupMixin, metaclass=EngineMeta):
         #
         source_obj = self.driver.get_object(source_bucket_key, source_file_key)
         destination_container = self.driver.get_container(destination_bucket_key)
+        size_before = self.get_file_size(destination_bucket, destination_filename)
 
         # Check if driver supports copy_object (not all drivers do, e.g., LocalStorageDriver)
         if hasattr(self.driver, 'copy_object') and callable(getattr(self.driver, 'copy_object')):
@@ -585,6 +694,8 @@ class EngineBase(ManualCleanupMixin, metaclass=EngineMeta):
                         os.unlink(temp_file_path)
                     except Exception as e:
                         log.warning(f"Failed to delete temporary file {temp_file_path}: {e}")
+        #
+        self._apply_size_delta(destination_bucket, self.get_file_size(destination_bucket, destination_filename) - size_before)
 
     def move_object(self, source_bucket, source_filename, destination_bucket, destination_filename):
         # Check file size limit (128 MB)
