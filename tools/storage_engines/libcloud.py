@@ -35,7 +35,6 @@ from pylon.core.tools import log  # pylint: disable=E0401,E0611
 from tools import context, this  # pylint: disable=E0401
 from tools import config as c  # pylint: disable=E0401
 
-from .. import db
 from ..minio_tools import space_monitor, throughput_monitor  # pylint: disable=E0401
 from ...models.storage import StorageMeta
 from . import fs_encode_name, fs_decode_name, lifecycle_from_meta, validate_file_name
@@ -458,13 +457,14 @@ class EngineBase(ManualCleanupMixin, metaclass=EngineMeta):
             encoder=self.storage_libcloud_encoder,
         )
         #
-        with db.with_project_schema_session(None) as session:
-            meta_obj = session.query(StorageMeta).where(StorageMeta.id == meta_key).first()
-            if meta_obj is not None:
-                session.delete(meta_obj)
-        #
         container = self.driver.get_container(bucket_key)
         self.driver.delete_container(container)
+        # Committed, and only once the bucket is gone: a stale row would hand its tags and size to a new namesake.
+        from sqlalchemy import delete  # pylint: disable=C0415,E0401
+        table = StorageMeta.__table__
+        with context.db.make_session() as session:
+            session.execute(delete(table).where(table.c.id == meta_key))
+            session.commit()
 
     def configure_bucket_lifecycle(self, bucket, days):
         meta = self._load_meta(bucket)
