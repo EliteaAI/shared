@@ -18,8 +18,11 @@
 """ Authenticated encryption for platform-produced artifacts
 
 An artifact (project backup, chat export, ...) is wrapped in a framed
-AES-256-GCM envelope keyed from SECRETS_MASTER_KEY, so it can only be read
-back on a setup holding the same master key. Every artifact kind has its own
+AES-256-GCM envelope keyed from BACKUP_ENCRYPTION_KEY, or SECRETS_MASTER_KEY
+when no backup key is set (export_key). A reader picks the key the header
+fingerprint names among the backup key, the previous backup key and the master
+key (Envelope.select_key), so setups sharing a backup key read each other's
+artifacts. Every artifact kind has its own
 magic and HKDF info strings: keys are domain separated, so an artifact of one
 kind can never be accepted as another.
 
@@ -94,6 +97,68 @@ def configured_master_key():
     if isinstance(value, bytes):
         return value
     return str(value).encode("utf-8")
+
+
+MIN_BACKUP_KEY_LENGTH = 32
+BACKUP_KEY_NAMES = ("BACKUP_ENCRYPTION_KEY", "BACKUP_ENCRYPTION_KEY_PREVIOUS")
+
+
+class BackupKeyError(ValueError):
+    """ A backup key is configured but can not be used """
+
+
+def _configured_backup_key(name):
+    """ A backup key from the config as bytes, None when unset """
+    from tools import config as pylon_config  # pylint: disable=E0401,C0415
+    #
+    value = getattr(pylon_config, name, None)
+    # An unquoted empty YAML value reaches the config as None, which its "str" type turns into "None"
+    if not value or value == "None":
+        return None
+    return value if isinstance(value, bytes) else str(value).encode("utf-8")
+
+
+def _weak_backup_key_message(name):
+    return "{} is shorter than {} characters".format(name, MIN_BACKUP_KEY_LENGTH)
+
+
+def _weak_backup_keys():
+    """ Names of the backup keys that are set but too short to use """
+    return [
+        name for name in BACKUP_KEY_NAMES
+        if _configured_backup_key(name) is not None
+        and len(_configured_backup_key(name)) < MIN_BACKUP_KEY_LENGTH
+    ]
+
+
+def export_key():
+    """ The key new backups and exports are encrypted with, None when the setup has none """
+    name = BACKUP_KEY_NAMES[0]
+    key = _configured_backup_key(name)
+    if key is None:
+        return configured_master_key()
+    # No fallback to the master key: the artifact would silently stop being portable
+    if len(key) < MIN_BACKUP_KEY_LENGTH:
+        raise BackupKeyError(_weak_backup_key_message(name) + ", files can not be encrypted")
+    return key
+
+
+def restore_keys():
+    """ Keys an artifact may have been encrypted with, in order of preference """
+    weak = _weak_backup_keys()
+    keys = []
+    for name in BACKUP_KEY_NAMES:
+        if name in weak:
+            log.error("artifact_crypto: %s, ignored for restore", _weak_backup_key_message(name))
+            continue
+        keys.append(_configured_backup_key(name))
+    keys.append(configured_master_key())
+    #
+    unique = []
+    for key in keys:
+        if key is not None and key not in unique:
+            unique.append(key)
+    return unique
 
 
 def resolve_policy(config, config_key):
@@ -294,6 +359,32 @@ class Envelope:  # pylint: disable=R0902
     def header_key_id(self, head):
         """ Fingerprint of the key an artifact was encrypted with, read from its header """
         return self._read_header(_Reader(iter([head])))[1]["key_id"]
+
+    def select_key(self, head):
+        """ The configured key an artifact was encrypted with, picked by its header fingerprint
+
+        Raises EnvelopeIntegrityError for a malformed header, BackupKeyError when
+        nothing matched and a configured backup key is too short to be used,
+        ValueError when no key is configured and EnvelopeKeyMismatch otherwise.
+        """
+        fingerprint = self.header_key_id(head)
+        keys = restore_keys()
+        for key in keys:
+            if self.key_id(key) == fingerprint:
+                return key
+        #
+        # A key that is set but unusable is the likely cause, not a missing or different key
+        weak = _weak_backup_keys()
+        if weak:
+            raise BackupKeyError(_weak_backup_key_message(weak[0]) + ", it can not be used for restore")
+        if not keys:
+            raise ValueError(
+                "this {} is encrypted but no backup encryption key is configured on this setup".format(self.label)
+            )
+        raise EnvelopeKeyMismatch(
+            "this {} was encrypted with a different key; set BACKUP_ENCRYPTION_KEY "
+            "(or BACKUP_ENCRYPTION_KEY_PREVIOUS) to the backup key of the source setup".format(self.label)
+        )
 
     def iter_decrypt(self, chunks, master_key):
         """ Unwrap the envelope, verifying every frame """
