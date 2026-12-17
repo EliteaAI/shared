@@ -134,6 +134,9 @@ class Config(metaclass=SingletonABC):  # pylint: disable=R0903
                 ("CENTRY_USE_INFLUX", "bool", False),
                 ("SECRETS_ENGINE", "str", "managed_vault"),
                 ("SECRETS_MASTER_KEY", "str", None),
+                # Project backup envelope key (admin plugin); falls back to SECRETS_MASTER_KEY
+                ("BACKUP_ENCRYPTION_KEY", "str", None),
+                ("BACKUP_ENCRYPTION_KEY_PREVIOUS", "str", None),
                 ("SECRETS_FILESYSTEM_PATH", "str", "/tmp/secrets"),
                 # Customer-operated Vault for governed credential references (all optional)
                 ("CORPORATE_VAULT_ADDR", "str", None),

@@ -291,6 +291,10 @@ class Envelope:  # pylint: disable=R0902
         #
         return magic + b"\n" + line + b"\n", header, salt, frame_size
 
+    def header_key_id(self, head):
+        """ Fingerprint of the key an artifact was encrypted with, read from its header """
+        return self._read_header(_Reader(iter([head])))[1]["key_id"]
+
     def iter_decrypt(self, chunks, master_key):
         """ Unwrap the envelope, verifying every frame """
         reader = _Reader(chunks)
