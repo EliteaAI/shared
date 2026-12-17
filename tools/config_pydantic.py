@@ -72,6 +72,8 @@ class TheConfig(BaseSettings):
     CENTRY_USE_INFLUX: bool = False
     SECRETS_ENGINE: str = "managed_vault"
     SECRETS_MASTER_KEY: Optional[str] = None
+    BACKUP_ENCRYPTION_KEY: Optional[str] = None
+    BACKUP_ENCRYPTION_KEY_PREVIOUS: Optional[str] = None
     SECRETS_FILESYSTEM_PATH: str = "/tmp/secrets"
     CORPORATE_VAULT_ADDR: Optional[str] = None
     CORPORATE_VAULT_NAMESPACE: Optional[str] = None
